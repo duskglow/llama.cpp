@@ -3674,6 +3674,13 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
                     return false; // TODO this could in principle be implemented though currently there is no use case.
                 }
+                {
+                    ggml_backend_buffer_t a_buf = a->view_src ? a->view_src->buffer : a->buffer;
+                    if (ggml_is_quantized(a->type) && !ggml_is_contiguously_allocated(a) &&
+                            !(a_buf && ggml_backend_buffer_is_cuda(a_buf))) {
+                        return false;
+                    }
+                }
                 if (b->type == GGML_TYPE_F16 && a->type != GGML_TYPE_F16 && !ggml_cuda_op_mul_mat_use_fwht(op)) {
                     return false;
                 }

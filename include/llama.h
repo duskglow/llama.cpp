@@ -359,6 +359,9 @@ extern "C" {
         // override key-value pairs of the model meta data
         const struct llama_model_kv_override * kv_overrides;
 
+        // optional path to a JSON MLP trunk prefix-slicing schedule (NULL or empty = disabled; falls back to LLAMA_TRUNK_SCHEDULE env var)
+        const char * trunk_schedule_path;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool check_tensors;   // validate model tensor data
@@ -409,6 +412,10 @@ extern "C" {
 
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+
+        // minimum top-1 softmax probability to accept sliced-trunk single-token decode without full-MLP fallback
+        // < 0 = check LLAMA_TRUNK_FALLBACK_PROB env var (default 0.0 = disabled); 0.0 = disabled
+        float  trunk_fallback_prob;
 
         // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
         // Linux and macOS only [EXPERIMENTAL]

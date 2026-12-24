@@ -2229,6 +2229,24 @@ ggml_tensor * llm_graph_context::build_ffn(
                  int   il) const {
     const llm_arch arch = model.arch;
 
+    // opt-in contiguous MLP prefix slicing: zero-copy views of [0..active_k) neurons
+    if (!cparams.force_full_mlp && il >= 0 && up && gate && down && type_gate == LLM_FFN_PAR) {
+        const int64_t active_k = model.get_trunk_active_k(il);
+        const int64_t n_ff = down->ne[0];
+        if (active_k > 0 && active_k < n_ff && up->ne[1] == n_ff && gate->ne[1] == n_ff) {
+            GGML_ASSERT(active_k % ggml_blck_size(down->type) == 0);
+            up   = ggml_view_2d(ctx0, up,   up->ne[0],   active_k,    up->nb[1],   0);
+            gate = ggml_view_2d(ctx0, gate, gate->ne[0], active_k,    gate->nb[1], 0);
+            down = ggml_view_2d(ctx0, down, active_k,    down->ne[1], down->nb[1], 0);
+            if (up_b) {
+                up_b = ggml_view_1d(ctx0, up_b, active_k, 0);
+            }
+            if (gate_b) {
+                gate_b = ggml_view_1d(ctx0, gate_b, active_k, 0);
+            }
+        }
+    }
+
     ggml_tensor * tmp = up ? build_lora_mm(up, cur) : cur;
     cb(tmp, "ffn_up", il);
 

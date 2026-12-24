@@ -23,11 +23,13 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cctype>
 #include <cfloat>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <numeric>
@@ -1500,6 +1502,7 @@ struct llama_model::impl {
     size_t lazy_size = 0;
 
     buft_list_t cpu_buft_list;
+    buft_list_t cpu_buft_list_no_extra;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
 
     struct layer_dev {
@@ -1879,6 +1882,289 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     prec_policy.load(ml, *this);
 }
 
+// Minimal zero-dependency JSON parser for opt-in MLP trunk prefix-slicing schedules.
+// Accepts:
+//   1. verify_and_permute_mlp.py output: {"active_k_per_layer": [k0, k1, ...], ...}
+//   2. Bare JSON array: [k0, k1, ...]
+//   3. Layer-index map: {"0": k0, "1": k1, ...}
+namespace {
+
+struct trunk_json_reader {
+    const std::string & s;
+    size_t pos = 0;
+
+    void skip_ws() {
+        while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) {
+            ++pos;
+        }
+    }
+
+    bool consume(char c) {
+        skip_ws();
+        if (pos < s.size() && s[pos] == c) {
+            ++pos;
+            return true;
+        }
+        return false;
+    }
+
+    std::string parse_string() {
+        skip_ws();
+        if (pos >= s.size() || s[pos] != '"') {
+            throw std::runtime_error("trunk_schedule: expected JSON string");
+        }
+        ++pos;
+        std::string out;
+        while (pos < s.size()) {
+            char c = s[pos++];
+            if (c == '"') {
+                return out;
+            }
+            if (c == '\\') {
+                if (pos >= s.size()) {
+                    throw std::runtime_error("trunk_schedule: unterminated string escape");
+                }
+                char esc = s[pos++];
+                switch (esc) {
+                    case '"':  out.push_back('"');  break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/':  out.push_back('/');  break;
+                    case 'b':  out.push_back('\b'); break;
+                    case 'f':  out.push_back('\f'); break;
+                    case 'n':  out.push_back('\n'); break;
+                    case 'r':  out.push_back('\r'); break;
+                    case 't':  out.push_back('\t'); break;
+                    case 'u':
+                        if (pos + 4 > s.size()) {
+                            throw std::runtime_error("trunk_schedule: truncated \\u escape");
+                        }
+                        pos += 4;
+                        out.push_back('?');
+                        break;
+                    default:
+                        out.push_back(esc);
+                        break;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        throw std::runtime_error("trunk_schedule: unterminated JSON string");
+    }
+
+    int64_t parse_int() {
+        skip_ws();
+        const size_t start = pos;
+        if (pos < s.size() && s[pos] == '-') {
+            ++pos;
+        }
+        const size_t digits_start = pos;
+        while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) {
+            ++pos;
+        }
+        if (pos == digits_start) {
+            throw std::runtime_error("trunk_schedule: expected integer value");
+        }
+        if (pos < s.size() && (s[pos] == '.' || s[pos] == 'e' || s[pos] == 'E')) {
+            throw std::runtime_error("trunk_schedule: expected integer active_k, got floating-point number");
+        }
+        return std::stoll(s.substr(start, pos - start));
+    }
+
+    std::vector<int64_t> parse_int_array() {
+        if (!consume('[')) {
+            throw std::runtime_error("trunk_schedule: expected '[' for active_k array");
+        }
+        std::vector<int64_t> vals;
+        skip_ws();
+        if (consume(']')) {
+            return vals;
+        }
+        while (true) {
+            vals.push_back(parse_int());
+            if (consume(',')) {
+                continue;
+            }
+            if (consume(']')) {
+                return vals;
+            }
+            throw std::runtime_error("trunk_schedule: expected ',' or ']' in active_k array");
+        }
+    }
+
+    void skip_value() {
+        skip_ws();
+        if (pos >= s.size()) {
+            throw std::runtime_error("trunk_schedule: unexpected end of JSON");
+        }
+        const char c = s[pos];
+        if (c == '"') {
+            (void) parse_string();
+        } else if (c == '{') {
+            ++pos;
+            if (consume('}')) {
+                return;
+            }
+            while (true) {
+                (void) parse_string();
+                if (!consume(':')) {
+                    throw std::runtime_error("trunk_schedule: expected ':' in JSON object");
+                }
+                skip_value();
+                if (consume(',')) {
+                    continue;
+                }
+                if (consume('}')) {
+                    return;
+                }
+                throw std::runtime_error("trunk_schedule: expected ',' or '}' in JSON object");
+            }
+        } else if (c == '[') {
+            ++pos;
+            if (consume(']')) {
+                return;
+            }
+            while (true) {
+                skip_value();
+                if (consume(',')) {
+                    continue;
+                }
+                if (consume(']')) {
+                    return;
+                }
+                throw std::runtime_error("trunk_schedule: expected ',' or ']' in JSON array");
+            }
+        } else if (s.compare(pos, 4, "true") == 0) {
+            pos += 4;
+        } else if (s.compare(pos, 5, "false") == 0) {
+            pos += 5;
+        } else if (s.compare(pos, 4, "null") == 0) {
+            pos += 4;
+        } else if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) {
+            if (c == '-') {
+                ++pos;
+            }
+            while (pos < s.size() && (std::isdigit(static_cast<unsigned char>(s[pos])) ||
+                    s[pos] == '.' || s[pos] == 'e' || s[pos] == 'E' || s[pos] == '+' || s[pos] == '-')) {
+                ++pos;
+            }
+        } else {
+            throw std::runtime_error(format("trunk_schedule: unexpected JSON token '%c'", c));
+        }
+    }
+};
+
+static bool is_unsigned_digits(const std::string & str) {
+    if (str.empty()) {
+        return false;
+    }
+    for (char c : str) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static std::vector<int64_t> parse_trunk_schedule_file(const std::string & path, uint32_t n_layer) {
+    std::ifstream file(path);
+    if (!file.is_open()) {
+        throw std::runtime_error(format("trunk_schedule: failed to open '%s'", path.c_str()));
+    }
+    std::ostringstream ss;
+    ss << file.rdbuf();
+    const std::string content = ss.str();
+
+    trunk_json_reader r { content, 0 };
+    r.skip_ws();
+    if (r.pos >= content.size()) {
+        throw std::runtime_error(format("trunk_schedule: file '%s' is empty", path.c_str()));
+    }
+
+    if (content[r.pos] == '[') {
+        auto arr = r.parse_int_array();
+        if (arr.size() != (size_t) n_layer) {
+            throw std::runtime_error(format(
+                "trunk_schedule: '%s' has %zu entries, expected n_layer = %u",
+                path.c_str(), arr.size(), n_layer));
+        }
+        return arr;
+    }
+
+    if (!r.consume('{')) {
+        throw std::runtime_error(format("trunk_schedule: '%s' must start with '{' or '['", path.c_str()));
+    }
+
+    bool has_active_k_array = false;
+    std::vector<int64_t> active_k_array;
+    std::map<uint32_t, int64_t> layer_map;
+
+    r.skip_ws();
+    if (!r.consume('}')) {
+        while (true) {
+            const std::string key = r.parse_string();
+            if (!r.consume(':')) {
+                throw std::runtime_error(format("trunk_schedule: expected ':' after key '%s'", key.c_str()));
+            }
+            if (key == "active_k_per_layer") {
+                active_k_array = r.parse_int_array();
+                has_active_k_array = true;
+            } else if (is_unsigned_digits(key)) {
+                const uint32_t lid = (uint32_t) std::stoul(key);
+                layer_map[lid] = r.parse_int();
+            } else {
+                r.skip_value();
+            }
+            if (r.consume(',')) {
+                continue;
+            }
+            if (r.consume('}')) {
+                break;
+            }
+            throw std::runtime_error(format("trunk_schedule: malformed JSON object in '%s'", path.c_str()));
+        }
+    }
+
+    if (has_active_k_array) {
+        if (active_k_array.size() != (size_t) n_layer) {
+            throw std::runtime_error(format(
+                "trunk_schedule: '%s' active_k_per_layer has %zu entries, expected n_layer = %u",
+                path.c_str(), active_k_array.size(), n_layer));
+        }
+        return active_k_array;
+    }
+
+    if (!layer_map.empty()) {
+        std::vector<int64_t> res(n_layer, 0);
+        for (uint32_t l = 0; l < n_layer; ++l) {
+            auto it = layer_map.find(l);
+            if (it == layer_map.end()) {
+                throw std::runtime_error(format(
+                    "trunk_schedule: '%s' missing layer index %u", path.c_str(), l));
+            }
+            res[l] = it->second;
+        }
+        return res;
+    }
+
+    throw std::runtime_error(format(
+        "trunk_schedule: '%s' does not contain 'active_k_per_layer' array or layer-index map",
+        path.c_str()));
+}
+
+static std::string resolve_trunk_schedule_path(const llama_model_params & params) {
+    if (params.trunk_schedule_path != nullptr && params.trunk_schedule_path[0] != '\0') {
+        return std::string(params.trunk_schedule_path);
+    }
+    const char * env_path = std::getenv("LLAMA_TRUNK_SCHEDULE");
+    if (env_path != nullptr && env_path[0] != '\0') {
+        return std::string(env_path);
+    }
+    return {};
+}
+
+} // anonymous namespace
+
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -1921,8 +2207,33 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     LLAMA_LOG_INFO("%s: loading model tensors, this can take a while... (load_mode = %s)\n",
         __func__, load_mode_name);
 
+    // optional opt-in per-layer MLP prefix-slicing schedule (no-op when disabled)
+    trunk_active_k.clear();
+    trunk_schedule_path = resolve_trunk_schedule_path(params);
+    if (!trunk_schedule_path.empty()) {
+        const uint32_t n_layer = hparams.n_layer();
+        trunk_active_k = parse_trunk_schedule_file(trunk_schedule_path, n_layer);
+        for (uint32_t l = 0; l < n_layer; ++l) {
+            const int64_t k    = trunk_active_k[l];
+            const int64_t n_ff = (int64_t) hparams.n_ff(l);
+            if (k <= 0 || k > n_ff) {
+                throw std::runtime_error(format(
+                    "trunk_schedule: layer %u has invalid active_k = %lld (expected 0 < active_k <= %lld)",
+                    l, (long long) k, (long long) n_ff));
+            }
+            if (k % 256 != 0 && !ml.no_alloc) {
+                LLAMA_LOG_WARN(
+                    "trunk_schedule: layer %u active_k = %lld is not aligned to 256 (K-quant super-block size)\n",
+                    l, (long long) k);
+            }
+        }
+    }
+
     // build a list of buffer types for the CPU and GPU devices
     pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
+    if (!trunk_active_k.empty()) {
+        pimpl->cpu_buft_list_no_extra = make_cpu_buft_list(devices, /*use_extra_bufts=*/false, params.no_host);
+    }
     for (const auto & dev : devices) {
         buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
         // add CPU buffer types as a fallback
@@ -2012,6 +2323,49 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         // call the per-model loading function
         load_arch_tensors(ml);
+
+        // validate trunk prefix-slicing against actual loaded ffn_down quantization block sizes & log summary
+        if (!trunk_active_k.empty()) {
+            const uint32_t n_layer = hparams.n_layer();
+            uint32_t n_sliced = 0;
+            int64_t total_ff = 0;
+            int64_t kept_ff  = 0;
+            std::ostringstream ks_list;
+            ks_list << "[";
+            for (uint32_t l = 0; l < n_layer; ++l) {
+                const int64_t k    = trunk_active_k[l];
+                const int64_t n_ff = (int64_t) hparams.n_ff(l);
+                total_ff += n_ff;
+                kept_ff  += k;
+                if (l > 0) {
+                    ks_list << ", ";
+                }
+                ks_list << k;
+                if (k < n_ff) {
+                    ++n_sliced;
+                    const ggml_tensor * down = layers[l].ffn_down;
+                    if (down == nullptr) {
+                        throw std::runtime_error(format(
+                            "trunk_schedule: layer %u has active_k = %lld < %lld but layer.ffn_down is null",
+                            l, (long long) k, (long long) n_ff));
+                    }
+                    const int64_t blck = ggml_blck_size(down->type);
+                    if (k % blck != 0) {
+                        throw std::runtime_error(format(
+                            "trunk_schedule: layer %u active_k = %lld is not divisible by ffn_down block size %lld (type %s)",
+                            l, (long long) k, (long long) blck, ggml_type_name(down->type)));
+                    }
+                }
+            }
+            ks_list << "]";
+            if (!ml.no_alloc) {
+                const double skip_pct = total_ff > 0 ? 100.0 * double(total_ff - kept_ff) / double(total_ff) : 0.0;
+                LLAMA_LOG_INFO("%s: trunk_schedule='%s' | sliced %u/%u layers | MLP elements skipped: %.2f%% (%lld/%lld)\n",
+                    __func__, trunk_schedule_path.c_str(), n_sliced, n_layer, skip_pct,
+                    (long long) (total_ff - kept_ff), (long long) total_ff);
+                LLAMA_LOG_INFO("%s: trunk_schedule active_k = %s\n", __func__, ks_list.str().c_str());
+            }
+        }
 
         for (int i = 0; i < n_layer_all; ++i) {
             auto & layer = layers[i];
@@ -2571,6 +2925,15 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     if (tn.bid != -1) {
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
+        // CPU_REPACK interleaves blocks across rows and cannot be sliced with strided ggml_view_2d;
+        // keep CPU-resident sliced FFN weights in the standard host buffer while leaving GPU layers untouched.
+        if (!trunk_active_k.empty() &&
+                buft_list_layer == &pimpl->cpu_buft_list &&
+                (size_t) tn.bid < trunk_active_k.size() &&
+                trunk_active_k[tn.bid] < (int64_t) hparams.n_ff(tn.bid) &&
+                (tn.tensor == LLM_TENSOR_FFN_GATE || tn.tensor == LLM_TENSOR_FFN_UP || tn.tensor == LLM_TENSOR_FFN_DOWN)) {
+            buft_list_layer = &pimpl->cpu_buft_list_no_extra;
+        }
     }
     ggml_tensor * t = ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
@@ -3306,6 +3669,7 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
+        /*.trunk_schedule_path         =*/ nullptr,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,

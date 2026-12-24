@@ -2222,8 +2222,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.lazy_mode = params.lazy_mode;
     mparams.tensor_split    = params.tensor_split;
     mparams.check_tensors   = params.check_tensors;
-    mparams.use_extra_bufts = !params.no_extra_bufts;
-    mparams.no_host         = params.no_host;
+    mparams.use_extra_bufts     = !params.no_extra_bufts;
+    mparams.no_host             = params.no_host;
+    mparams.trunk_schedule_path = params.trunk_schedule_path.empty() ? nullptr : params.trunk_schedule_path.c_str();
 
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
@@ -2298,6 +2299,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.trunk_fallback_prob = params.trunk_fallback_prob;
 
     cparams.kv_offload_dir = params.kv_offload_dir.empty() ? nullptr : params.kv_offload_dir.c_str();
 
