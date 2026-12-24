@@ -2527,6 +2527,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_NO_HOST"));
     add_opt(common_arg(
+        {"--trunk-schedule"}, "FNAME",
+        "path to JSON per-layer MLP prefix-slicing schedule (empty = disabled)",
+        [](common_params & params, const std::string & value) {
+            params.trunk_schedule_path = value;
+        }
+    ).set_env("LLAMA_TRUNK_SCHEDULE"));
+    add_opt(common_arg(
+        {"--trunk-fallback-prob"}, "PROB",
+        "minimum top-1 softmax probability to accept sliced-trunk single-token decode without full-MLP fallback (default: 0.0 = disabled)",
+        [](common_params & params, const std::string & value) {
+            params.trunk_fallback_prob = std::stof(value);
+        }
+    ).set_env("LLAMA_TRUNK_FALLBACK_PROB"));
+    add_opt(common_arg(
         {"-ctk", "--cache-type-k"}, "TYPE",
         string_format(
             "KV cache data type for K\n"

@@ -834,6 +834,17 @@ struct llama_model {
     // per-tensor activation precision policy
     llama_prec_policy prec_policy;
 
+    // optional per-layer MLP prefix-slicing schedule (empty = disabled; otherwise active_k per layer)
+    std::vector<int64_t> trunk_active_k;
+    std::string          trunk_schedule_path;
+
+    int64_t get_trunk_active_k(int il) const {
+        if (il < 0 || (size_t) il >= trunk_active_k.size()) {
+            return 0;
+        }
+        return trunk_active_k[il];
+    }
+
     llama_hadamard hdmd;
 
     llama_weight_scales w_scales;

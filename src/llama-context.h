@@ -487,8 +487,8 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
-    // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
-    std::array<llm_graph_result_ptr, 2> gf_res_prev;
+    // Separate arenas give batches with/without outputs and sliced/full-MLP fallback distinct CUDA graph cache keys.
+    std::array<llm_graph_result_ptr, 4> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
@@ -547,4 +547,10 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // opt-in trunk confidence fallback telemetry & scratch logits buffer (when backend sampling skips logits.data)
+    uint64_t trunk_tokens_total    = 0;
+    uint64_t trunk_tokens_fast     = 0;
+    uint64_t trunk_tokens_fallback = 0;
+    std::vector<float> trunk_fallback_logits_buf;
 };

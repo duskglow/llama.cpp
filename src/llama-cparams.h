@@ -61,6 +61,9 @@ struct llama_cparams {
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
+    bool force_full_mlp = false; // runtime toggle to bypass MLP prefix slicing during fallback re-evaluation
+
+    float trunk_fallback_prob = 0.0f; // minimum top-1 softmax probability to accept sliced single-token decode (0 = disabled)
 
     size_t moe_cache_size;
     float  moe_cache_cpu_share;

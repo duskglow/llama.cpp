@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -225,6 +227,35 @@ llama_context::llama_context(
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv             = params.offload_kqv;
     cparams.no_perf                 = params.no_perf;
+    cparams.force_full_mlp          = false;
+
+    {
+        float fb_prob = params.trunk_fallback_prob;
+        if (fb_prob < 0.0f) {
+            const char * env_fb = std::getenv("LLAMA_TRUNK_FALLBACK_PROB");
+            if (env_fb != nullptr && env_fb[0] != '\0') {
+                char * endptr = nullptr;
+                const float parsed = std::strtof(env_fb, &endptr);
+                if (endptr == env_fb || !std::isfinite(parsed)) {
+                    LLAMA_LOG_WARN("%s: invalid LLAMA_TRUNK_FALLBACK_PROB='%s', disabling fallback\n", __func__, env_fb);
+                    fb_prob = 0.0f;
+                } else {
+                    fb_prob = parsed;
+                }
+            } else {
+                fb_prob = 0.0f;
+            }
+        }
+        if (fb_prob > 1.0f) {
+            LLAMA_LOG_WARN("%s: trunk_fallback_prob=%.4f > 1.0, clamping to 1.0\n", __func__, (double) fb_prob);
+            fb_prob = 1.0f;
+        }
+        cparams.trunk_fallback_prob = fb_prob > 0.0f ? fb_prob : 0.0f;
+        if (cparams.trunk_fallback_prob > 0.0f && !model.trunk_active_k.empty()) {
+            LLAMA_LOG_INFO("%s: trunk confidence fallback enabled (min top-1 softmax prob = %.4f)\n",
+                __func__, (double) cparams.trunk_fallback_prob);
+        }
+    }
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
@@ -509,8 +540,9 @@ llama_context::llama_context(
         const int64_t max_nodes = graph_max_nodes();
 
         gf_res_reserve = std::make_unique<llm_graph_result>(max_nodes);
-        for (auto & res : gf_res_prev) {
-            res = std::make_unique<llm_graph_result>(max_nodes);
+        const size_t n_arenas = (cparams.trunk_fallback_prob > 0.0f && !model.trunk_active_k.empty()) ? gf_res_prev.size() : 2;
+        for (size_t i = 0; i < n_arenas; ++i) {
+            gf_res_prev[i] = std::make_unique<llm_graph_result>(max_nodes);
         }
     }
 
@@ -703,6 +735,14 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    if (trunk_tokens_total > 0) {
+        const double fast_pct     = 100.0 * double(trunk_tokens_fast)     / double(trunk_tokens_total);
+        const double fallback_pct = 100.0 * double(trunk_tokens_fallback) / double(trunk_tokens_total);
+        fprintf(stderr, "[trunk-fallback] total=%" PRIu64 " fast=%" PRIu64 " (%.1f%%) fallback=%" PRIu64 " (%.1f%%) threshold=%.4f\n",
+                trunk_tokens_total, trunk_tokens_fast, fast_pct, trunk_tokens_fallback, fallback_pct,
+                (double) cparams.trunk_fallback_prob);
+    }
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
@@ -1050,8 +1090,10 @@ void llama_context::sched_reserve() {
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
     for (auto & res : gf_res_prev) {
-        res->set_max_nodes(max_nodes);
-        res->reset();
+        if (res) {
+            res->set_max_nodes(max_nodes);
+            res->reset();
+        }
     }
 
     // with the MoE cache only the first reserve creates the scheduler (no pipeline parallelism), the later ones reuse it
@@ -1342,7 +1384,9 @@ bool llama_context::memory_update(bool optimize) {
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
         for (auto & res : gf_res_prev) {
-            res->reset();
+            if (res) {
+                res->reset();
+            }
         }
         gf_res_prev_active = nullptr;
 
@@ -2724,6 +2768,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
 
+    // opt-in single-token confidence fallback: evaluate sliced trunk first, then re-run full MLP if top-1 prob < threshold
+    const bool check_trunk_fallback =
+        cparams.trunk_fallback_prob > 0.0f &&
+        !model.trunk_active_k.empty() &&
+        !cparams.force_full_mlp &&
+        n_tokens_all == 1 &&
+        n_outputs_all == 1 &&
+        !output_all;
+
+    bool                      fallback_have_logits = false;
+    const float *             fallback_logits_ptr  = nullptr;
+    llama_pos                 fallback_tok_pos     = 0;
+    std::vector<llama_seq_id> fallback_seq_ids;
+
     // ordering for the layer input device buffer
     llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
     ggml_backend_t  inject_backend = nullptr;
@@ -2828,7 +2886,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        const bool want_raw_logits = logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers);
+        if (want_raw_logits) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -2839,6 +2898,23 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+            }
+        }
+
+        if (check_trunk_fallback && t_logits && n_outputs == 1 && ubatch.n_tokens == 1) {
+            fallback_tok_pos = ubatch.pos[0];
+            fallback_seq_ids.assign(ubatch.seq_id[0], ubatch.seq_id[0] + ubatch.n_seq_id[0]);
+            if (want_raw_logits) {
+                fallback_logits_ptr  = logits.data + n_outputs_prev*n_vocab;
+                fallback_have_logits = true;
+            } else {
+                ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+                if (backend_res != nullptr) {
+                    trunk_fallback_logits_buf.resize((size_t) n_vocab);
+                    ggml_backend_tensor_get_async(backend_res, t_logits, trunk_fallback_logits_buf.data(), 0, (size_t) n_vocab * sizeof(float));
+                    fallback_logits_ptr  = trunk_fallback_logits_buf.data();
+                    fallback_have_logits = true;
+                }
             }
         }
 
@@ -2948,6 +3024,47 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
+
+    if (check_trunk_fallback && fallback_have_logits && fallback_logits_ptr != nullptr && n_vocab > 0) {
+        // wait for the 1-token logits transfer without closing the perf timer so retry time is included in t_eval_us
+        ggml_backend_sched_synchronize(sched.get());
+
+        float max_logit = fallback_logits_ptr[0];
+        for (int64_t i = 1; i < n_vocab; ++i) {
+            if (fallback_logits_ptr[i] > max_logit) {
+                max_logit = fallback_logits_ptr[i];
+            }
+        }
+        double sum_exp = 0.0;
+        for (int64_t i = 0; i < n_vocab; ++i) {
+            sum_exp += std::exp(double(fallback_logits_ptr[i] - max_logit));
+        }
+        const float top1_prob = (sum_exp > 0.0 && std::isfinite(sum_exp)) ? float(1.0 / sum_exp) : 0.0f;
+
+        trunk_tokens_total++;
+        if (top1_prob < cparams.trunk_fallback_prob) {
+            trunk_tokens_fallback++;
+
+            // roll back the single KV cache position written by the sliced pass so the full-MLP retry overwrites it cleanly
+            for (llama_seq_id sid : fallback_seq_ids) {
+                memory->seq_rm(sid, fallback_tok_pos, fallback_tok_pos + 1);
+            }
+
+            // avoid double-counting the retried token in perf token totals (wall time still includes the retry)
+            n_queued_tokens -= n_tokens_all;
+
+            struct force_full_mlp_guard {
+                bool & flag;
+                bool   prev;
+                force_full_mlp_guard(bool & f) : flag(f), prev(f) { flag = true; }
+                ~force_full_mlp_guard() { flag = prev; }
+            } guard(cparams.force_full_mlp);
+
+            return decode(batch_inp);
+        } else {
+            trunk_tokens_fast++;
+        }
+    }
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
@@ -3354,7 +3471,11 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
 }
 
 llm_graph_result * llama_context::get_gf_res_prev() {
-    return gf_res_prev[n_outputs > 0].get();
+    const size_t idx = (n_outputs > 0 ? 1 : 0) + (cparams.force_full_mlp ? 2 : 0);
+    if (!gf_res_prev[idx]) {
+        gf_res_prev[idx] = std::make_unique<llm_graph_result>(graph_max_nodes());
+    }
+    return gf_res_prev[idx].get();
 }
 
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
@@ -3428,13 +3549,20 @@ ggml_cgraph * llama_context::graph_reserve(
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
     for (auto & res : gf_res_prev) {
-        res->reset();
+        if (res) {
+            res->reset();
+        }
     }
     gf_res_prev_active = nullptr;
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
     const auto save_n_outputs = this->n_outputs;
+    const bool save_force_full_mlp = cparams.force_full_mlp;
+    if (cparams.trunk_fallback_prob > 0.0f && !model.trunk_active_k.empty()) {
+        // reserve compute buffers for the worst-case full-MLP fallback graph
+        cparams.force_full_mlp = true;
+    }
 
     this->n_outputs = n_outputs;
 
@@ -3450,6 +3578,7 @@ ggml_cgraph * llama_context::graph_reserve(
     res->reset();
 
     auto * gf = model.build_graph(gparams);
+    cparams.force_full_mlp = save_force_full_mlp;
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
@@ -4631,6 +4760,10 @@ void llama_context::perf_reset() {
     t_p_eval_us = n_p_eval = 0;
     n_reused    = 0;
 
+    trunk_tokens_total    = 0;
+    trunk_tokens_fast     = 0;
+    trunk_tokens_fallback = 0;
+
     // note: the reallocation counters are not reset - they track the lifetime totals for this context
 }
 
@@ -4945,6 +5078,7 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.trunk_fallback_prob         =*/ -1.0f,
         /*.kv_offload_dir              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,

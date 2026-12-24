@@ -620,6 +620,8 @@ struct common_params {
     bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
     bool load_mtp          = false; // load MTP/NextN layers
+    std::string trunk_schedule_path; // optional JSON schedule for per-layer MLP prefix slicing
+    float trunk_fallback_prob = 0.0f; // minimum top-1 softmax probability to accept sliced single-token decode (0 = disabled)
 
     bool single_turn       = false; // single turn chat conversation
 
