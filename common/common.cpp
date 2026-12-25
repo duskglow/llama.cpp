@@ -1984,20 +1984,30 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         if (params.control_vector_layer_start <= 0) params.control_vector_layer_start = 1;
         if (params.control_vector_layer_end   <= 0) params.control_vector_layer_end   = llama_model_n_layer(model);
 
-        const auto cvec = common_control_vector_load(params.control_vectors, llama_model_n_layer(model));
-        if (cvec.n_embd == -1) {
-            return res;
+        bool any_nonzero = false;
+        for (const auto & cv : params.control_vectors) {
+            if (cv.strength != 0.0f) {
+                any_nonzero = true;
+                break;
+            }
         }
 
-        int err = llama_set_adapter_cvec(
-                lctx,
-                cvec.data.data(),
-                cvec.data.size(),
-                cvec.n_embd,
-                params.control_vector_layer_start,
-                params.control_vector_layer_end);
-        if (err) {
-            return res;
+        if (!params.control_vector_init_without_apply && any_nonzero) {
+            const auto cvec = common_control_vector_load(params.control_vectors, llama_model_n_layer(model));
+            if (cvec.n_embd == -1) {
+                return res;
+            }
+
+            int err = llama_set_adapter_cvec(
+                    lctx,
+                    cvec.data.data(),
+                    cvec.data.size(),
+                    cvec.n_embd,
+                    params.control_vector_layer_start,
+                    params.control_vector_layer_end);
+            if (err) {
+                return res;
+            }
         }
     }
 

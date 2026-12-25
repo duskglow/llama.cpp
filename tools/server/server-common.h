@@ -159,6 +159,16 @@ bool are_lora_equal(
 std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_info> & loras);
 
 //
+// control vector utils
+//
+
+std::map<int, float> parse_cvec_request(const json & data);
+
+bool cvec_is_empty(const std::vector<float> & scales);
+
+bool are_cvec_equal(const std::vector<float> & c1, const std::vector<float> & c2);
+
+//
 // server_tokens
 //
 

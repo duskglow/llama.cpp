@@ -4042,6 +4042,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--control-vector-init-without-apply"},
+        string_format("load control vectors without applying them at startup (apply per-request via control_vectors) (default: %s)", params.control_vector_init_without_apply ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.control_vector_init_without_apply = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--sleep-idle-seconds"}, "SECONDS",
         string_format("number of seconds of idleness after which the server will sleep (default: %d; -1 = disabled)", params.sleep_idle_seconds),
         [](common_params & params, int value) {

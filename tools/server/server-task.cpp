@@ -40,6 +40,11 @@ json task_params::to_json(bool only_metrics) const {
         lora.push_back({{"id", it.first}, {"scale", it.second}});
     }
 
+    json control_vectors = json::array();
+    for (auto & it : this->control_vectors) {
+        control_vectors.push_back({{"id", it.first}, {"scale", it.second}});
+    }
+
     if (only_metrics) {
         return json {
             {"seed",                      sampling.seed},
@@ -84,6 +89,7 @@ json task_params::to_json(bool only_metrics) const {
             {"post_sampling_probs",       post_sampling_probs},
             {"backend_sampling",          sampling.backend_sampling},
             {"lora",                      lora},
+            {"control_vectors",           control_vectors},
         };
     }
 
@@ -143,6 +149,7 @@ json task_params::to_json(bool only_metrics) const {
         {"post_sampling_probs",       post_sampling_probs},
         {"backend_sampling",          sampling.backend_sampling},
         {"lora",                      lora},
+        {"control_vectors",           control_vectors},
     };
 }
 
@@ -1884,4 +1891,22 @@ json server_task_result_get_lora::to_json() {
 
 json server_task_result_apply_lora::to_json() {
     return json {{ "success", true }};
+}
+
+//
+// server_task_result_get_cvec
+//
+
+json server_task_result_get_cvec::to_json() {
+    json result = json::array();
+    for (size_t i = 0; i < cvecs.size(); ++i) {
+        result.push_back({
+            {"id",          i},
+            {"path",        cvecs[i].path},
+            {"scale",       cvecs[i].scale},
+            {"layer_start", layer_start},
+            {"layer_end",   layer_end},
+        });
+    }
+    return result;
 }

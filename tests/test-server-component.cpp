@@ -935,6 +935,83 @@ static void test_lora_helpers(testing & t) {
     });
 }
 
+static void test_cvec_helpers(testing & t) {
+    t.test("parse_cvec_request", [](testing & t) {
+        auto res = parse_cvec_request(json::array({
+            json{{"id", 0}, {"scale", 0.15}},
+            json{{"id", 2}, {"scale", -0.25}},
+            json{{"id", 0}, {"scale", -0.0}},
+        }));
+        t.assert_equal("count", (size_t) 2, res.size());
+        t.assert_equal("id 0 normalized", 0.0f, res.at(0));
+        t.assert_true("id 0 not negative zero", !std::signbit(res.at(0)));
+        t.assert_equal("id 2", -0.25f, res.at(2));
+
+        auto empty = parse_cvec_request(json::array());
+        t.assert_equal("empty", (size_t) 0, empty.size());
+
+        auto expect_throw = [&](const char * name, const json & input) {
+            bool threw = false;
+            try {
+                parse_cvec_request(input);
+            } catch (const std::runtime_error &) {
+                threw = true;
+            }
+            t.assert_true(name, threw);
+        };
+        expect_throw("non-object entry", json::array({123}));
+        expect_throw("missing id",       json::array({json{{"scale", 0.5}}}));
+        expect_throw("negative id",      json::array({json{{"id", -1}, {"scale", 0.5}}}));
+        expect_throw("non-number scale", json::array({json{{"id", 0}, {"scale", "0.5"}}}));
+        expect_throw("float overflow",   json::array({json{{"id", 0}, {"scale", 1e300}}}));
+    });
+
+    t.test("are_cvec_equal", [](testing & t) {
+        t.assert_true("both empty",         are_cvec_equal({}, {}));
+        t.assert_true("empty and zeros",    are_cvec_equal({}, {0.0f, 0.0f}));
+        t.assert_true("same nonzero",       are_cvec_equal({0.15f, 0.0f}, {0.15f, 0.0f}));
+        t.assert_true("diff scale",         !are_cvec_equal({0.15f, 0.0f}, {0.20f, 0.0f}));
+        t.assert_true("nonzero and empty",  !are_cvec_equal({0.15f}, {}));
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        t.assert_true("unknown sentinel not empty", !cvec_is_empty({nan}));
+        t.assert_true("unknown sentinel vs empty",  !are_cvec_equal({nan}, {}));
+        t.assert_true("unknown sentinel vs self",   !are_cvec_equal({nan}, {nan}));
+    });
+
+    t.test("slot_sched cvec isolation", [](testing & t) {
+        server_prompt p0;
+        p0.tokens.push_back(1);
+        p0.tokens.push_back(2);
+        p0.tokens.push_back(3);
+        p0.cvec_scales = {0.15f, 0.0f};
+
+        server_prompt p1;
+        p1.tokens.push_back(1);
+        p1.tokens.push_back(2);
+        p1.tokens.push_back(3);
+        p1.cvec_scales = {0.0f, 0.15f};
+
+        std::vector<server_slot_info> slots(2);
+        slots[0].id = 0;
+        slots[0].prompt = &p0;
+        slots[0].t_last_used = 10;
+        slots[1].id = 1;
+        slots[1].prompt = &p1;
+        slots[1].t_last_used = 20;
+
+        server_slot_sched sched;
+        sched.slot_prompt_similarity = 0.5f;
+
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.tokens.push_back(1);
+        task.tokens.push_back(2);
+        task.tokens.push_back(3);
+
+        t.assert_equal("matches slot 0 cvec", 0, sched.select(slots, task, {}, nullptr, {0.15f, 0.0f}).id_slot);
+        t.assert_equal("matches slot 1 cvec", 1, sched.select(slots, task, {}, nullptr, {0.0f, 0.15f}).id_slot);
+    });
+}
+
 //
 // server_pipe
 //
@@ -1862,20 +1939,20 @@ static void test_server_slot_sched_paused(testing & t) {
     server_task task(SERVER_TASK_TYPE_COMPLETION);
 
     t.test("idle slot", [&](testing & t) {
-        t.assert_equal("a new request takes the idle slot", 0, sched.select(slots, task, {}, nullptr).id_slot);
+        t.assert_equal("a new request takes the idle slot", 0, sched.select(slots, task, {}, nullptr, {}).id_slot);
     });
 
     // a new request would take the cells that the paused request needs to resume
     t.test("paused request", [&](testing & t) {
         slots[2].is_paused = true;
-        t.assert_equal("a new request waits", -1, sched.select(slots, task, {}, nullptr).id_slot);
+        t.assert_equal("a new request waits", -1, sched.select(slots, task, {}, nullptr, {}).id_slot);
 
         task.id_slot = 0;
-        t.assert_equal("a new request for a given slot waits", -1, sched.select(slots, task, {}, nullptr).id_slot);
+        t.assert_equal("a new request for a given slot waits", -1, sched.select(slots, task, {}, nullptr, {}).id_slot);
         task.id_slot = -1;
 
         slots[2].is_paused = false;
-        t.assert_equal("the request resumed, a new request takes the idle slot", 0, sched.select(slots, task, {}, nullptr).id_slot);
+        t.assert_equal("the request resumed, a new request takes the idle slot", 0, sched.select(slots, task, {}, nullptr, {}).id_slot);
     });
 }
 
@@ -1898,6 +1975,7 @@ int main(int argc, char ** argv) {
     t.test("sse",                             test_sse);
     t.test("json_helpers",                    test_json_helpers);
     t.test("lora_helpers",                    test_lora_helpers);
+    t.test("cvec_helpers",                    test_cvec_helpers);
     t.test("server_prompt_reuse",             test_server_prompt_reuse);
     t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
     t.test("server_pipe",                     test_server_pipe);

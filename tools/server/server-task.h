@@ -31,6 +31,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_ERASE,
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
+    SERVER_TASK_TYPE_GET_CVEC,
     SERVER_TASK_TYPE_TTS,
 };
 
@@ -98,6 +99,9 @@ struct task_params {
     int64_t t_max_predict_ms = -1; // if positive, limit the generation phase to this time limit
 
     std::map<int, float> lora; // mapping adapter ID -> scale
+
+    bool                 has_control_vectors = false;
+    std::map<int, float> control_vectors; // mapping control vector ID -> scale
 
     std::vector<std::string> antiprompt;
     std::vector<std::string> response_fields;
@@ -703,6 +707,18 @@ struct server_task_result_get_lora : server_task_result {
 };
 
 struct server_task_result_apply_lora : server_task_result {
+    virtual json to_json() override;
+};
+
+struct server_task_result_get_cvec : server_task_result {
+    struct cvec {
+        std::string path;
+        float       scale;
+    };
+    std::vector<cvec> cvecs;
+    int32_t layer_start = -1;
+    int32_t layer_end   = -1;
+
     virtual json to_json() override;
 };
 

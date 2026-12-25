@@ -258,6 +258,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--chat-input-special, --no-chat-input-special` | experimental: whether to parse special tokens from user input messages in chat completions, does not affect the raw /completions endpoint (default: enabled)<br/>note: this is not a security feature, do not rely on it to prevent prompt injection<br/>(env: LLAMA_ARG_CHAT_INPUT_SPECIAL) |
 | `-sps, --slot-prompt-similarity SIMILARITY` | how much the prompt of a request must match the prompt of a slot in order to use that slot (default: 0.10, 0.0 = disabled) |
 | `--lora-init-without-apply` | load LoRA adapters without applying them (apply later via POST /lora-adapters) (default: disabled) |
+| `--control-vector-init-without-apply` | load control vectors without applying them at startup (apply per-request via `control_vectors`) (default: disabled) |
 | `--sleep-idle-seconds SECONDS` | number of seconds of idleness after which the server will sleep (default: -1; -1 = disabled) |
 | `--log-prompts-dir PATH` | Log prompts to directory (auto-created if not present; only used for debugging, default: disabled) |
 | `--spec-draft-hf, -hfd, -hfrd, --hf-repo-draft <user>/<model>[:quant]` | Same as --hf-repo, but for the draft model (default: unused)<br/>(env: LLAMA_ARG_SPEC_DRAFT_HF_REPO) |
@@ -665,6 +666,8 @@ These words will not be included in the completion, so make sure to add them to 
 `response_fields`: A list of response fields, for example: `"response_fields": ["content", "generation_settings/n_predict"]`. If the specified field is missing, it will simply be omitted from the response without triggering an error. Note that fields with a slash will be unnested; for example, `generation_settings/n_predict` will move the field `n_predict` from the `generation_settings` object to the root of the response and give it a new name.
 
 `lora`: A list of LoRA adapters to be applied to this specific request. Each object in the list must contain `id` and `scale` fields. For example: `[{"id": 0, "scale": 0.5}, {"id": 1, "scale": 1.1}]`. If a LoRA adapter is not specified in the list, its scale will default to `0.0`. Please note that requests with different LoRA configurations will not be batched together, which may result in performance degradation.
+
+`control_vectors`: A list of control vectors to be applied to this specific request. Each object in the list must contain an integer `id` (matching the CLI order of `--control-vector` / `--control-vector-scaled`, see `GET /control-vectors`) and a finite `scale` field. For example: `[{"id": 0, "scale": 0.15}, {"id": 1, "scale": 0.15}]`. Vectors not listed default to `0.0`, passing `[]` disables all control vectors for that request, and omitting the field uses the server startup defaults. Requests with different control vector configurations are not batched together and do not share prompt KV caches.
 
 **Response format**
 
@@ -1431,6 +1434,31 @@ To know the `id` of the adapter, use GET `/lora-adapters`
 [
   {"id": 0, "scale": 0.2},
   {"id": 1, "scale": 0.8}
+]
+```
+
+### GET `/control-vectors`: Get list of loaded control vectors
+
+This endpoint returns the control vectors loaded at startup via `--control-vector` or `--control-vector-scaled`, along with their default scales and layer range. To load control vectors at startup with default scale `0.0` (applying them only on requests that pass `control_vectors`), add `--control-vector-init-without-apply`.
+
+**Response format**
+
+```json
+[
+    {
+        "id": 0,
+        "path": "vector_a.gguf",
+        "scale": 0.0,
+        "layer_start": 1,
+        "layer_end": 40
+    },
+    {
+        "id": 1,
+        "path": "vector_b.gguf",
+        "scale": 0.0,
+        "layer_start": 1,
+        "layer_end": 40
+    }
 ]
 ```
 

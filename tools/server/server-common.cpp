@@ -364,6 +364,68 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
 }
 
 //
+// control vector utils
+//
+
+std::map<int, float> parse_cvec_request(const json & data) {
+    std::map<int, float> cvec;
+    for (const auto & entry : data) {
+        if (!entry.is_object()) {
+            throw std::runtime_error("Error: each entry in 'control_vectors' must be an object with 'id' and 'scale' fields");
+        }
+        if (!entry.contains("id") || !entry.at("id").is_number_integer()) {
+            throw std::runtime_error("Error: each entry in 'control_vectors' must have an integer 'id' field");
+        }
+        const int64_t id_raw = entry.at("id").get<int64_t>();
+        if (id_raw < 0 || id_raw > std::numeric_limits<int>::max()) {
+            throw std::runtime_error("Error: 'id' in 'control_vectors' must be a non-negative integer");
+        }
+        float scale = 0.0f;
+        if (entry.contains("scale") && !entry.at("scale").is_null()) {
+            if (!entry.at("scale").is_number()) {
+                throw std::runtime_error("Error: 'scale' in 'control_vectors' must be a number");
+            }
+            const double scale_d = entry.at("scale").get<double>();
+            if (!std::isfinite(scale_d) || std::abs(scale_d) > (double) std::numeric_limits<float>::max()) {
+                throw std::runtime_error("Error: 'scale' in 'control_vectors' must be a finite value in 32-bit float range");
+            }
+            scale = (float) scale_d;
+            if (scale == 0.0f) {
+                scale = 0.0f; // normalize -0.0f
+            }
+        }
+        cvec[(int) id_raw] = scale;
+    }
+    return cvec;
+}
+
+bool cvec_is_empty(const std::vector<float> & scales) {
+    for (float s : scales) {
+        if (s != 0.0f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool are_cvec_equal(const std::vector<float> & c1, const std::vector<float> & c2) {
+    const bool e1 = cvec_is_empty(c1);
+    const bool e2 = cvec_is_empty(c2);
+    if (e1 && e2) {
+        return true;
+    }
+    if (e1 != e2 || c1.size() != c2.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < c1.size(); ++i) {
+        if (c1[i] != c2[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+//
 // base64 utils (TODO: use the base64::decode from base64.hpp)
 //
 

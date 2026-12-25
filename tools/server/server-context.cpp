@@ -26,10 +26,12 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <filesystem>
 #include <random>
@@ -469,8 +471,8 @@ struct server_slot {
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, const std::vector<float> & cvec_new) {
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx, cvec_new);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -489,6 +491,7 @@ struct server_slot {
     }
 
     std::vector<common_adapter_lora_info> lora;
+    std::vector<float> cvec_scales;
     int32_t alora_invocation_start = -1;
 
     // sampling
@@ -674,7 +677,8 @@ struct server_slot {
 
         return task->type == other_slot.task->type
             && inp_embd.size() == other_slot.inp_embd.size()
-            && are_lora_equal(lora, other_slot.lora);
+            && are_lora_equal(lora, other_slot.lora)
+            && are_cvec_equal(cvec_scales, other_slot.cvec_scales);
     }
 
     // returns -1 if the generation is limitless
@@ -1180,6 +1184,12 @@ private:
 
     llama_context * ctx_tgt = nullptr;
 
+    // per-request control vectors loaded at unit scale (indexed by CLI order)
+    std::vector<common_control_vector_data> cvec_loaded;
+    std::vector<float> default_cvec_scales;
+    std::vector<float> active_cvec_scales;
+    std::vector<float> cvec_buf;
+
     server_batch batch;
 
     llama_model   * model_dft = nullptr;
@@ -1272,6 +1282,11 @@ private:
 
         ctx_tgt = nullptr;
         model_tgt = nullptr;
+
+        cvec_loaded.clear();
+        default_cvec_scales.clear();
+        active_cvec_scales.clear();
+        cvec_buf.clear();
 
         mtmd_free(mctx);
         mctx = nullptr;
@@ -1447,6 +1462,39 @@ private:
         if (ctx_tgt == nullptr) {
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
+        }
+
+        // pre-load individual control vectors at unit scale for per-request composition
+        cvec_loaded.clear();
+        default_cvec_scales.clear();
+        active_cvec_scales.clear();
+        cvec_buf.clear();
+        if (!params_base.control_vectors.empty()) {
+            const int32_t n_layer = llama_model_n_layer(model_tgt);
+            const int32_t n_embd  = llama_model_n_embd(model_tgt);
+            if (params_base.control_vector_layer_start <= 0) params_base.control_vector_layer_start = 1;
+            if (params_base.control_vector_layer_end   <= 0) params_base.control_vector_layer_end   = n_layer;
+
+            cvec_loaded.reserve(params_base.control_vectors.size());
+            default_cvec_scales.reserve(params_base.control_vectors.size());
+            for (size_t i = 0; i < params_base.control_vectors.size(); ++i) {
+                const auto & info = params_base.control_vectors[i];
+                auto cv = common_control_vector_load({{ 1.0f, info.fname }}, n_layer);
+                if (cv.n_embd != n_embd) {
+                    SRV_ERR("failed to load control vector %zu ('%s'): n_embd=%d (expected %d)\n",
+                            i, info.fname.c_str(), cv.n_embd, n_embd);
+                    return false;
+                }
+                cvec_loaded.push_back(std::move(cv));
+                default_cvec_scales.push_back(params_base.control_vector_init_without_apply ? 0.0f : info.strength);
+            }
+            cvec_buf.assign((size_t) n_layer * n_embd, 0.0f);
+            active_cvec_scales = default_cvec_scales;
+            SRV_INF("loaded %zu control vector(s) for per-request scaling (layers %d..%d, init_without_apply=%s)\n",
+                    cvec_loaded.size(),
+                    params_base.control_vector_layer_start,
+                    params_base.control_vector_layer_end,
+                    params_base.control_vector_init_without_apply ? "true" : "false");
         }
 
         vocab = llama_model_get_vocab(model_tgt);
@@ -1800,8 +1848,9 @@ private:
                 const auto id_dft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_compat_id(ctx_dft)) : std::nullopt;
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
                         params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
-                prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
-                prompt_cache->disk->lora       = params_base.lora_adapters;
+                prompt_cache->disk->min_tokens  = params_base.cache_disk_min_tokens;
+                prompt_cache->disk->lora        = params_base.lora_adapters;
+                prompt_cache->disk->cvec_scales = default_cvec_scales;
             }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
@@ -2028,6 +2077,7 @@ private:
 
         // the state is only valid for the same adapters, see launch_slot_with_task()
         const auto task_loras = get_task_lora(task);
+        const auto task_cvecs = get_task_cvec(task);
         if (lora_all_alora(task_loras)) {
             return {};
         }
@@ -2038,14 +2088,16 @@ private:
             infos[i].can_donate = other.is_processing()
                 && other.task->type == task.type
                 && can_share_task(*other.task)
-                && are_lora_equal(other.lora, task_loras);
+                && are_lora_equal(other.lora, task_loras)
+                && are_cvec_equal(other.cvec_scales, task_cvecs);
 
             const bool is_started = other.state != SLOT_STATE_IDLE && other.state != SLOT_STATE_WAIT_OTHER && other.state != SLOT_STATE_STARTED;
             infos[i].n_task_done = is_started ? other.prompt.n_tokens() : -1;
         }
 
         // the cached tokens are kept only if the adapters do not change
-        const int32_t n_have = are_lora_equal(slot.lora, task_loras) ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact) : 0;
+        const int32_t n_have = (are_lora_equal(slot.lora, task_loras) && are_cvec_equal(slot.cvec_scales, task_cvecs))
+            ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact) : 0;
 
         return slot_sched.select_donor(infos, task, slot.id, n_have);
     }
@@ -2068,7 +2120,7 @@ private:
             const bool is_pending = same_task &&
                 (donor.state == SLOT_STATE_WAIT_OTHER || donor.state == SLOT_STATE_STARTED || donor.state == SLOT_STATE_PROCESSING_PROMPT);
 
-            const int32_t n_donor = same_task && are_lora_equal(donor.lora, slot.lora)
+            const int32_t n_donor = same_task && are_lora_equal(donor.lora, slot.lora) && are_cvec_equal(donor.cvec_scales, slot.cvec_scales)
                 ? donor.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact) : 0;
 
             const bool past_split = donor.state == SLOT_STATE_PROCESSING_PROMPT && donor.prompt.n_tokens() > slot.n_tokens_donor;
@@ -2131,8 +2183,9 @@ private:
         slot.prompt_save(*prompt_cache);
 
         const auto lora = get_task_lora(task);
+        const auto cvec = get_task_cvec(task);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+        if (!slot.prompt_load(*prompt_cache, task.tokens, lora, cvec)) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
@@ -2142,7 +2195,7 @@ private:
 
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                if (!slot.prompt_load(*prompt_cache, task.tokens, lora, cvec)) {
                     slot.prompt_clear();
                 }
             }
@@ -2203,10 +2256,76 @@ private:
         return task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
     }
 
-    bool launch_slot_with_task(server_slot & slot, server_task && task) {
-        auto task_loras = get_task_lora(task);
+    std::vector<float> get_task_cvec(const server_task & task) const {
+        if (!task.params.has_control_vectors) {
+            return default_cvec_scales;
+        }
+        std::vector<float> scales(cvec_loaded.size(), 0.0f);
+        for (const auto & [id, scale] : task.params.control_vectors) {
+            if (id >= 0 && (size_t) id < scales.size()) {
+                scales[id] = scale;
+            }
+        }
+        return scales;
+    }
 
-        // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
+    void apply_cvec_if_needed(const std::vector<float> & scales) {
+        if (cvec_loaded.empty() || are_cvec_equal(scales, active_cvec_scales)) {
+            return;
+        }
+        // wait for any in-flight backend work before mutating cvec tensors
+        llama_synchronize(ctx_tgt);
+        if (cvec_is_empty(scales)) {
+            llama_set_adapter_cvec(ctx_tgt, nullptr, 0, 0, 0, 0);
+            active_cvec_scales = scales;
+            return;
+        }
+        std::fill(cvec_buf.begin(), cvec_buf.end(), 0.0f);
+        const size_t n_loaded = std::min(scales.size(), cvec_loaded.size());
+        for (size_t i = 0; i < n_loaded; ++i) {
+            const float s = scales[i];
+            if (s == 0.0f) {
+                continue;
+            }
+            const auto & src = cvec_loaded[i].data;
+            const size_t n = std::min(src.size(), cvec_buf.size());
+            for (size_t j = 0; j < n; ++j) {
+                cvec_buf[j] += src[j] * s;
+            }
+        }
+        const int32_t n_embd = llama_model_n_embd(model_tgt);
+        const int err = llama_set_adapter_cvec(
+                ctx_tgt,
+                cvec_buf.data(),
+                cvec_buf.size(),
+                n_embd,
+                params_base.control_vector_layer_start,
+                params_base.control_vector_layer_end);
+        if (err != 0) {
+            SRV_ERR("failed to apply per-request control vector (err=%d)\n", err);
+            return;
+        }
+        active_cvec_scales = scales;
+    }
+
+    bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        if (task.params.has_control_vectors) {
+            for (const auto & [id, scale] : task.params.control_vectors) {
+                if (id < 0 || (size_t) id >= cvec_loaded.size()) {
+                    send_error(task, string_format("Invalid control vector id %d (loaded: %zu)", id, cvec_loaded.size()), ERROR_TYPE_INVALID_REQUEST);
+                    return false;
+                }
+                if (!std::isfinite(scale)) {
+                    send_error(task, string_format("Invalid control vector scale for id %d", id), ERROR_TYPE_INVALID_REQUEST);
+                    return false;
+                }
+            }
+        }
+
+        auto task_loras = get_task_lora(task);
+        auto task_cvecs = get_task_cvec(task);
+
+        // the state can come from the prompt cache, so it is compared with its own lora/cvec config, not with the one of the last task
         if (!are_lora_equal(task_loras, slot.prompt.lora)) {
             // if lora has changed, check to see if the cache should be cleared
             if (lora_should_clear_cache(slot.prompt.lora, task_loras)) {
@@ -2216,7 +2335,12 @@ private:
                 SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
             }
         }
+        if (!are_cvec_equal(task_cvecs, slot.prompt.cvec_scales)) {
+            SLT_TRC(slot, "%s", "clearing cache for control vector change\n");
+            slot.prompt.clear();
+        }
         slot.lora = task_loras;
+        slot.cvec_scales = task_cvecs;
 
         // if using alora, make sure it's only a single one requested and active
         size_t alora_invocation_start = task.tokens.size();
@@ -2267,6 +2391,7 @@ private:
         }
 
         slot.prompt.lora = slot.lora;
+        slot.prompt.cvec_scales = slot.cvec_scales;
 
         slot.prompt.n_system = -1;
         slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
@@ -3348,7 +3473,7 @@ private:
 
                     const int id_task = task.id;
 
-                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get(), get_task_cvec(task));
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
 
@@ -3651,6 +3776,10 @@ private:
 
                         slot->prompt.clear();
                         slot->prompt.tokens = std::move(restored);
+                        if (!cvec_loaded.empty()) {
+                            // slot files do not store control vector scales; mark unknown to avoid cross-scale KV reuse
+                            slot->prompt.cvec_scales = { std::numeric_limits<float>::quiet_NaN() };
+                        }
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
@@ -3737,6 +3866,21 @@ private:
                     params_base.lora_adapters = new_loras;
                     auto res = std::make_unique<server_task_result_apply_lora>();
                     res->id = task.id;
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_GET_CVEC:
+                {
+                    auto res = std::make_unique<server_task_result_get_cvec>();
+                    res->id = task.id;
+                    res->layer_start = params_base.control_vector_layer_start;
+                    res->layer_end   = params_base.control_vector_layer_end;
+                    for (size_t i = 0; i < params_base.control_vectors.size(); ++i) {
+                        const float s = i < default_cvec_scales.size() ? default_cvec_scales[i] : 0.0f;
+                        res->cvecs.push_back(server_task_result_get_cvec::cvec{
+                            params_base.control_vectors[i].fname,
+                            s,
+                        });
+                    }
                     queue_results.send(std::move(res));
                 } break;
         }
@@ -3955,8 +4099,9 @@ private:
             auto & alora_disabled_id = batch.alora_disabled_id;
 
             // TODO @ngxson : alora handling is too messy, need to refactor it to be more clear and maintainable
-            // apply lora, only need to do it once per batch
+            // apply lora and control vectors, only need to do it once per batch
             common_set_adapter_lora(ctx_tgt, slot_batched->lora);
+            apply_cvec_if_needed(slot_batched->cvec_scales);
 
             // if the lora is temporarily disabled for an alora, re-enable it
             // for next time
@@ -7166,6 +7311,32 @@ void server_routes::init_routes() {
         }
 
         GGML_ASSERT(dynamic_cast<server_task_result_apply_lora*>(result.get()) != nullptr);
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->get_control_vectors = [this](const server_http_req & req) {
+        auto res = create_response();
+
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_GET_CVEC);
+            task.id = rd.get_new_id();
+            rd.post_task(std::move(task));
+        }
+
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+
+        GGML_ASSERT(dynamic_cast<server_task_result_get_cvec*>(result.get()) != nullptr);
         res->ok(result->to_json());
         return res;
     };
